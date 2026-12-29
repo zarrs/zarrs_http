@@ -231,7 +231,17 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn http_store_bad_request() -> Result<(), Box<dyn Error>> {
-        let store = HTTPStore::new("https://raw.githubusercontent.com/bad").unwrap();
+        let mut server = mockito::Server::new();
+        let get = server
+            .mock("GET", "/data/zarr.json")
+            .with_status(400)
+            .create();
+        let head = server
+            .mock("HEAD", "/data/zarr.json")
+            .with_status(400)
+            .expect(2)
+            .create();
+        let store = HTTPStore::new(&format!("{}/data", server.url()))?;
         assert!(store.get(&"zarr.json".try_into().unwrap()).is_err());
         assert!(store
             .get_partial(
@@ -240,6 +250,8 @@ mod tests {
             )
             .is_err());
         assert!(store.size_key(&"zarr.json".try_into().unwrap()).is_err());
+        get.assert();
+        head.assert();
         Ok(())
     }
 }
