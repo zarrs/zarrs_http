@@ -15,13 +15,12 @@
 //! - the MIT license [LICENSE-MIT](https://docs.rs/crate/zarrs_http/latest/source/LICENCE-MIT) or <http://opensource.org/licenses/MIT>, at your option.
 
 use zarrs_storage::{
-    byte_range::ByteRangeIterator, MaybeBytes, MaybeBytesIterator, ReadableStorageTraits,
-    StorageError, StoreKey,
+    byte_range::{ByteRange, ByteRangeIterator, InvalidByteRangeError},
+    Bytes, MaybeBytes, MaybeBytesIterator, ReadableStorageTraits, StorageError, StoreKey,
 };
 
-use itertools::multiunzip;
 use reqwest::{
-    header::{HeaderValue, CONTENT_LENGTH, RANGE},
+    header::{CONTENT_LENGTH, RANGE},
     StatusCode, Url,
 };
 use std::str::FromStr;
@@ -63,9 +62,9 @@ impl HTTPStore {
 
     /// Set whether to batch range requests.
     ///
-    /// Defaults to true.
-    /// Some servers do not fully support multipart ranges and might return an entire resource given such a request.
-    /// It may be preferable to disable batched range requests in this case, so that each range request is a single part range.
+    /// By default, nearby ranges are read together in a single contiguous request,
+    /// fetching at most 64 KiB of gaps per request. Disable batching to request
+    /// each non-empty range separately.
     pub fn set_batch_range_requests(&mut self, batch_range_requests: bool) {
         self.batch_range_requests = batch_range_requests;
     }
@@ -108,61 +107,85 @@ impl ReadableStorageTraits for HTTPStore {
         let Some(size) = self.size_key(key)? else {
             return Ok(None);
         };
-        let (bytes_strs, bytes_lengths, bytes_start_end): (
-            Vec<String>,
-            Vec<usize>,
-            Vec<(usize, usize)>,
-        ) = multiunzip(byte_ranges.map(|byte_range| {
-            (
-                format!("{}-{}", byte_range.start(size), byte_range.end(size) - 1),
-                usize::try_from(byte_range.length(size)).unwrap(),
-                (
-                    usize::try_from(byte_range.start(size)).unwrap(),
-                    usize::try_from(byte_range.end(size)).unwrap(),
-                ),
-            )
-        }));
-        let bytes_strs = bytes_strs.join(", ");
+        let capacity = byte_ranges.size_hint().0;
+        let mut values = Vec::with_capacity(capacity);
+        let mut ranges = Vec::with_capacity(capacity);
+        for (index, range) in byte_ranges.enumerate() {
+            let valid = match range {
+                ByteRange::FromStart(start, length) => {
+                    start <= size && length.unwrap_or(0) <= size - start
+                }
+                ByteRange::Suffix(length) => length <= size,
+            };
+            if !valid {
+                return Err(InvalidByteRangeError::new(range, size).into());
+            }
+            values.push(Bytes::new());
+            let range = range.to_range(size);
+            if !range.is_empty() {
+                ranges.push((index, range));
+            }
+        }
 
-        let range = HeaderValue::from_str(&format!("bytes={bytes_strs}")).unwrap();
-        let response = self
-            .client
-            .get(url)
-            .header(RANGE, range)
-            .send()
-            .map_err(handle_reqwest_error)?;
-
-        match response.status() {
-            StatusCode::NOT_FOUND => Err(StorageError::from("the http server returned a NOT FOUND status for the byte range request, but returned a non zero size for CONTENT_LENGTH")),
-            StatusCode::PARTIAL_CONTENT => {
-                // TODO: Gracefully handle a response from the server which does not include all requested by ranges
-                let mut bytes = response.bytes().map_err(handle_reqwest_error)?;
-                if bytes.len() as u64
-                    == bytes_lengths
-                        .iter()
-                        .sum::<usize>() as u64
-                {
-                    let bytes = bytes_lengths.into_iter().map(move |length| Ok(bytes.split_to(length)));
-                    Ok(Some(Box::new(bytes)))
-                } else {
-                    Err(StorageError::from(
-                        "http partial content response did not include all requested byte ranges",
-                    ))
+        // Sort for coalescing, then put the slices back in the caller's order.
+        if self.batch_range_requests {
+            ranges.sort_unstable_by_key(|(_, range)| range.start);
+        }
+        let mut remaining = ranges.as_slice();
+        while let Some((_, first)) = remaining.first() {
+            let mut request = first.clone();
+            let mut count = 1;
+            if self.batch_range_requests {
+                // Bound the extra bytes fetched across all gaps in this request.
+                let mut budget = 64 * 1024_u64;
+                for (_, range) in &remaining[1..] {
+                    let gap = range.start.saturating_sub(request.end);
+                    if gap > budget {
+                        break;
+                    }
+                    budget -= gap;
+                    request.end = request.end.max(range.end);
+                    count += 1;
                 }
             }
-            StatusCode::OK => {
-                // Received all bytes
-                let bytes = response.bytes().map_err(handle_reqwest_error)?;
-                let bytes = bytes_start_end.into_iter().map(move |(start, end)| {
-                    Ok(bytes.slice(start..end))
-                });
-                Ok(Some(Box::new(bytes)))
+
+            let range = format!("bytes={}-{}", request.start, request.end - 1);
+            let response = self
+                .client
+                .get(url.clone())
+                .header(RANGE, range)
+                .send()
+                .map_err(handle_reqwest_error)?;
+            match response.status() {
+                StatusCode::PARTIAL_CONTENT => {}
+                StatusCode::OK => {
+                    // The server ignored Range. Reuse the full body for all remaining ranges.
+                    request = 0..size;
+                    count = remaining.len();
+                }
+                status => {
+                    return Err(StorageError::from(format!(
+                        "the http server responded with status {status} for the byte range request"
+                    )))
+                }
             }
-            _ => Err(StorageError::from(format!(
-                "the http server responded with status {} for the byte range request",
-                response.status()
-            ))),
+            let bytes = response.bytes().map_err(handle_reqwest_error)?;
+            let expected = request.end - request.start;
+            if bytes.len() as u64 != expected {
+                return Err(StorageError::from(format!(
+                    "expected {expected} bytes for the http range request, got {}",
+                    bytes.len()
+                )));
+            }
+            for (index, range) in &remaining[..count] {
+                // Each offset is within the response body, so it fits in usize.
+                let start = usize::try_from(range.start - request.start).unwrap();
+                let end = usize::try_from(range.end - request.start).unwrap();
+                values[*index] = bytes.slice(start..end);
+            }
+            remaining = &remaining[count..];
         }
+        Ok(Some(Box::new(values.into_iter().map(Ok))))
     }
 
     fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
@@ -207,7 +230,6 @@ pub enum HTTPStoreCreateError {
 mod tests {
     use super::*;
     use std::error::Error;
-    use zarrs_storage::byte_range::ByteRange;
 
     const HTTP_TEST_PATH_REF: &str =
         "https://raw.githubusercontent.com/zarrs/zarrs/main/zarrs/tests/data/store";
@@ -231,7 +253,17 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn http_store_bad_request() -> Result<(), Box<dyn Error>> {
-        let store = HTTPStore::new("https://raw.githubusercontent.com/bad").unwrap();
+        let mut server = mockito::Server::new();
+        let get = server
+            .mock("GET", "/data/zarr.json")
+            .with_status(400)
+            .create();
+        let head = server
+            .mock("HEAD", "/data/zarr.json")
+            .with_status(400)
+            .expect(2)
+            .create();
+        let store = HTTPStore::new(&format!("{}/data", server.url()))?;
         assert!(store.get(&"zarr.json".try_into().unwrap()).is_err());
         assert!(store
             .get_partial(
@@ -240,6 +272,102 @@ mod tests {
             )
             .is_err());
         assert!(store.size_key(&"zarr.json".try_into().unwrap()).is_err());
+        get.assert();
+        head.assert();
+        Ok(())
+    }
+
+    fn mock_chunk(size: usize) -> (mockito::ServerGuard, HTTPStore) {
+        let mut server = mockito::Server::new();
+        server
+            .mock("HEAD", "/data/chunk")
+            .with_header("content-length", &size.to_string())
+            .create();
+        let store = HTTPStore::new(&format!("{}/data", server.url())).unwrap();
+        (server, store)
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn strided_ranges() -> Result<(), Box<dyn Error>> {
+        // Four bytes from each row of a transposed 32 x 32 x 32 chunk.
+        let chunk: Vec<u8> = (0..=250).cycle().take(32 * 1024).collect();
+        let (mut server, store) = mock_chunk(chunk.len());
+        let get = server
+            .mock("GET", "/data/chunk")
+            .match_header("range", "bytes=0-32739")
+            .with_status(206)
+            .with_header("content-range", "bytes 0-32739/32768")
+            .with_body(&chunk[..32740])
+            .create();
+        let ranges = (0..1024).map(|i| ByteRange::FromStart(i * 32, Some(4)));
+        let parts = store
+            .get_partial_many(&"chunk".try_into()?, Box::new(ranges))?
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()?;
+        get.assert();
+        assert_eq!(parts.len(), 1024);
+        for (part, row) in parts.iter().zip(chunk.chunks_exact(32)) {
+            assert_eq!(part.as_ref(), &row[..4]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn separate_ranges() -> Result<(), Box<dyn Error>> {
+        // A large gap splits a batch. With batching disabled even a small gap does.
+        for (batch, size) in [(true, 100_000), (false, 8)] {
+            let (mut server, mut store) = mock_chunk(size);
+            store.set_batch_range_requests(batch);
+            let suffix = server
+                .mock("GET", "/data/chunk")
+                .match_header("range", format!("bytes={}-{}", size - 2, size - 1).as_str())
+                .with_status(206)
+                .with_body("gh")
+                .create();
+            let first = server
+                .mock("GET", "/data/chunk")
+                .match_header("range", "bytes=0-0")
+                .with_status(206)
+                .with_body("a")
+                .create();
+            let ranges = [
+                ByteRange::Suffix(2),
+                ByteRange::from(0..0),
+                ByteRange::from(0..1),
+            ];
+            let parts = store
+                .get_partial_many(&"chunk".try_into()?, Box::new(ranges.into_iter()))?
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(parts, ["gh", "", "a"]);
+            suffix.assert();
+            first.assert();
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn server_ignores_range() -> Result<(), Box<dyn Error>> {
+        let (mut server, mut store) = mock_chunk(8);
+        let get = server
+            .mock("GET", "/data/chunk")
+            .with_body("abcdefgh")
+            .create();
+        store.set_batch_range_requests(false);
+        let ranges = [
+            ByteRange::from(5..),
+            ByteRange::from(1..3),
+            ByteRange::from(5..),
+        ];
+        let parts = store
+            .get_partial_many(&"chunk".try_into()?, Box::new(ranges.into_iter()))?
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(parts, ["fgh", "bc", "fgh"]);
+        get.assert();
         Ok(())
     }
 }
